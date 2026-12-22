@@ -83,6 +83,11 @@ interface DeviceManager {
     payload: Record<string, unknown>,
     sourceTimestamp?: number,
   ): void;
+  updateDeviceStatus(
+    integrationId: string,
+    sourceDeviceId: string,
+    status: "online" | "offline",
+  ): void;
   migrateIntegrationId(
     oldIntegrationId: string,
     newIntegrationId: string,
@@ -160,7 +165,9 @@ interface NetatmoStationDevice {
   module_name: string;
   firmware: number;
   wifi_status: number;
-  dashboard_data: NetatmoDashboard;
+  reachable?: boolean;
+  // Omitted by Netatmo when the station is unreachable
+  dashboard_data?: NetatmoDashboard;
   modules?: NetatmoStationModule[];
   place?: { timezone?: string };
 }
@@ -172,6 +179,7 @@ interface NetatmoStationModule {
   firmware: number;
   rf_status: number;
   battery_percent: number;
+  reachable?: boolean;
   dashboard_data?: NetatmoDashboard;
 }
 
@@ -213,7 +221,8 @@ const REFRESH_MARGIN_S = 300;
 const DEFAULT_POLL_INTERVAL_MS = 300_000;
 /** Consecutive poll failures before raising a system alarm (~30 min at the 5-min cadence). */
 const POLL_FAILURE_ALARM_THRESHOLD = 6;
-const POLL_ALARM_ID = "netatmo-weather-poll";
+// The core reads `poll-fail:<integration id>` to tell that an integration is down.
+const POLL_ALARM_ID = `poll-fail:${INTEGRATION_ID}`;
 /**
  * Hours re-read on every poll, before the current one: they cover the rolling
  * 24 hours (`sum_rain_24`), late uploads from Netatmo and a failed poll.
@@ -895,8 +904,14 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
       const baseDiscovered = mapStationToDiscovered(station);
       this.deviceManager.upsertFromDiscovery(INTEGRATION_ID, INTEGRATION_ID, baseDiscovered);
 
-      const basePayload = extractDashboardPayload(station.dashboard_data, station.type);
-      this.deviceManager.updateDeviceData(INTEGRATION_ID, baseName, basePayload);
+      // Nothing is written for an unreachable device: updateDeviceData would flip
+      // it back online at every poll.
+      if (station.reachable === false || !station.dashboard_data) {
+        this.deviceManager.updateDeviceStatus(INTEGRATION_ID, baseName, "offline");
+      } else {
+        const basePayload = extractDashboardPayload(station.dashboard_data, station.type);
+        this.deviceManager.updateDeviceData(INTEGRATION_ID, baseName, basePayload);
+      }
 
       // Discover + update each sub-module
       for (const mod of station.modules ?? []) {
@@ -904,9 +919,17 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
         const modDiscovered = mapModuleToDiscovered(mod);
         this.deviceManager.upsertFromDiscovery(INTEGRATION_ID, INTEGRATION_ID, modDiscovered);
 
-        const modPayload: Record<string, unknown> = mod.dashboard_data
-          ? extractDashboardPayload(mod.dashboard_data, mod.type, station.place?.timezone)
-          : {};
+        // The rain hours missed meanwhile are read back once it is reachable.
+        if (mod.reachable === false || !mod.dashboard_data) {
+          this.deviceManager.updateDeviceStatus(INTEGRATION_ID, modName, "offline");
+          continue;
+        }
+
+        const modPayload: Record<string, unknown> = extractDashboardPayload(
+          mod.dashboard_data,
+          mod.type,
+          station.place?.timezone,
+        );
         if (mod.battery_percent !== undefined) {
           modPayload.battery = mod.battery_percent;
         }

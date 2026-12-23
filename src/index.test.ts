@@ -333,6 +333,7 @@ describe("Netatmo Weather plugin — hourly rain", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   const settings = new Map<string, string>();
   const updates: Array<{ device: string; payload: Record<string, unknown>; ts?: number }> = [];
+  const statuses: Array<{ device: string; status: string }> = [];
   const discovered: Array<{ friendlyName: string; data: Array<{ key: string; category: string; unit?: string }> }> = [];
 
   const rainModule = {
@@ -368,6 +369,7 @@ describe("Netatmo Weather plugin — hourly rain", () => {
     tmpDir = mkdtempSync(join(tmpdir(), "netatmo-plugin-test-"));
     settings.clear();
     updates.length = 0;
+    statuses.length = 0;
     discovered.length = 0;
     settings.set("integration.netatmo_weather.client_id", "cid");
     settings.set("integration.netatmo_weather.client_secret", "secret");
@@ -405,11 +407,124 @@ describe("Netatmo Weather plugin — hourly rain", () => {
           void discovered.push(d),
         updateDeviceData: (_i: string, device: string, payload: Record<string, unknown>, ts?: number) =>
           void updates.push({ device, payload, ts }),
+        updateDeviceStatus: (_i: string, device: string, status: string) =>
+          void statuses.push({ device, status }),
         migrateIntegrationId: () => 0,
       },
       pluginDir: join(tmpDir, "plugins", "netatmo_weather"),
     });
   }
+
+  it("keeps polling when an unreachable station has no dashboard_data, and marks it offline", async () => {
+    const { dashboard_data: _omit, ...unreachable } = station;
+    const mods = [
+      { ...rainModule, reachable: false },
+      { ...rainModule, _id: "05:00:00:00:00:02", module_name: "Ext", dashboard_data: undefined },
+      { ...rainModule, module_name: "Jardin" },
+    ];
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("/oauth2/token")
+        ? tokenResponse("t")
+        : new Response(
+            JSON.stringify({ body: { devices: [{ ...unreachable, reachable: false, modules: mods }] }, status: "ok" }),
+            { status: 200 },
+          ),
+    );
+    const p = plugin();
+    await p.start();
+    await p.stop();
+    expect(statuses).toEqual(
+      expect.arrayContaining([
+        { device: "Salon", status: "offline" },
+        { device: "Pluviomètre", status: "offline" },
+        { device: "Ext", status: "offline" },
+      ]),
+    );
+    // A write flips them back online: only the rain gauges get one, their rolling
+    // total. The reachable module is still processed.
+    const away = updates.filter((u) => u.device !== "Jardin");
+    expect(away.map((u) => u.device)).toEqual(["Pluviomètre", "Ext"]);
+    expect(away.every((u) => Object.keys(u.payload).join() === "sum_rain_24")).toBe(true);
+    expect(updates.some((u) => u.device === "Jardin")).toBe(true);
+  });
+
+  describe("unreachable rain gauge", () => {
+    let away: boolean;
+    let measureFails: boolean;
+    let log: string[];
+
+    beforeEach(() => {
+      away = false;
+      measureFails = false;
+      log = [];
+      const base = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.includes("/api/getstationsdata")) {
+          const { dashboard_data: _omit, ...bare } = rainModule;
+          const mod = away ? { ...bare, reachable: false } : rainModule;
+          return new Response(
+            JSON.stringify({ body: { devices: [{ ...station, modules: [mod] }] }, status: "ok" }),
+            { status: 200 },
+          );
+        }
+        if (measureFails && url.includes("/api/getmeasure")) throw new Error("network down");
+        return base(url);
+      });
+      vi.spyOn(updates, "push").mockImplementation((u) => {
+        if (u.device === "Pluviomètre") log.push(`rain24=${String(u.payload.sum_rain_24)}`);
+        return 0;
+      });
+      vi.spyOn(statuses, "push").mockImplementation((s) => {
+        log.push(s.status);
+        return 0;
+      });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    const pollAt = async (p: ReturnType<typeof plugin>, hours: number) => {
+      vi.setSystemTime((NOW_S + hours * H) * 1000);
+      log.length = 0;
+      await p.refresh();
+      return [...log];
+    };
+
+    it("lets sum_rain_24 age out, writes it only when it changes, and ends offline", async () => {
+      const p = plugin();
+      await p.start();
+      away = true;
+      const first = await pollAt(p, 1);
+      expect(first[first.length - 1]).toBe("offline");
+      expect(await pollAt(p, 2)).toEqual(["offline"]); // unchanged: no write
+      expect(await pollAt(p, 30)).toEqual(["rain24=0", "offline"]);
+      expect(await pollAt(p, 31)).toEqual(["offline"]);
+      await p.stop();
+    });
+
+    it("ages out from the known hours when the hourly read fails", async () => {
+      const p = plugin();
+      await p.start();
+      away = true;
+      measureFails = true;
+      expect(await pollAt(p, 30)).toEqual(["rain24=0", "offline"]);
+      await p.stop();
+    });
+
+    it("invents no total when nothing is known and the read fails", async () => {
+      away = true;
+      measureFails = true;
+      const p = plugin();
+      await p.start();
+      expect(log).toEqual(["offline"]);
+      await p.stop();
+    });
+  });
+
+  it("does not mark reachable devices offline", async () => {
+    const p = plugin();
+    await p.start();
+    await p.stop();
+    expect(statuses).toEqual([]);
+  });
 
   const rainUpdates = () => updates.filter((u) => "rain" in u.payload);
 

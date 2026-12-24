@@ -9,8 +9,8 @@
  * hour, sent with `sourceTimestamp` = the hour start. The totals come from
  * Netatmo's own hourly aggregate (getmeasure, sum_rain), never from the
  * dashboard's `Rain`, which is the latest 5-minute measure and cannot be
- * summed (the dashboard refreshes every ~10 minutes, so a poll every 5 reads
- * some measures twice and misses others). A year of hours is backfilled, 1000
+ * summed (the dashboard refreshes every ~10 minutes, so a poll reads some
+ * measures twice and misses others). A year of hours is backfilled, 1000
  * hours per poll (nine polls).
  *
  * Netatmo's `sum_rain_24` is the rain since local midnight despite its name
@@ -218,9 +218,21 @@ const SETTINGS_PREFIX = `integration.${INTEGRATION_ID}.`;
 const BASE_URL = "https://api.netatmo.com";
 const REQUEST_TIMEOUT_MS = 30_000;
 const REFRESH_MARGIN_S = 300;
-const DEFAULT_POLL_INTERVAL_MS = 300_000;
-/** Consecutive poll failures before raising a system alarm (~30 min at the 5-min cadence). */
-const POLL_FAILURE_ALARM_THRESHOLD = 6;
+// From 1 March 2027 Netatmo allows 100 calls per user per hour, maybe shared
+// by all the applications of an account. A station uploads about every 10 minutes, so a
+// faster poll mostly reads the same values again.
+const DEFAULT_POLL_INTERVAL_S = 600;
+const MIN_POLL_INTERVAL_S = 300;
+/** The hourly rain is read at most this often, whatever the polling interval. */
+const RAIN_READ_INTERVAL_MS = 9 * 60_000;
+/** Netatmo counts over an hour and does not say when calls are accepted again. */
+const LIMIT_PAUSE_MS = 15 * 60_000;
+/** Too many calls at once: a shorter matter, unless Netatmo gives a delay. */
+const BURST_PAUSE_MS = 60_000;
+/** Netatmo's error code for the hourly limit, sent with HTTP 403. */
+const LIMIT_ERROR_CODE = 26;
+/** Failures in a row, as a duration, before raising a system alarm. */
+const POLL_FAILURE_ALARM_AFTER_MS = 30 * 60_000;
 // The core reads `poll-fail:<integration id>` to tell that an integration is down.
 const POLL_ALARM_ID = `poll-fail:${INTEGRATION_ID}`;
 /**
@@ -234,7 +246,7 @@ const RAIN_ROLLING_PAST_HOURS = 23;
 const RAIN_BACKFILL_DAYS = 364;
 /**
  * Hours backfilled per poll: getmeasure returns at most 1024 values, so a year
- * takes nine polls (~45 min at the default 5 min), newest weeks first.
+ * takes nine polls (~90 min at the default 10 min), newest weeks first.
  */
 const RAIN_BACKFILL_STEP_HOURS = 1000;
 /** Consecutive failures of one backfill step before it is skipped, so it cannot stall forever. */
@@ -263,7 +275,7 @@ export class PollFailureTracker {
   private failures = 0;
   private raised = false;
 
-  constructor(private readonly threshold: number) {}
+  constructor(public threshold: number) {}
 
   get consecutiveFailures(): number {
     return this.failures;
@@ -286,6 +298,11 @@ export class PollFailureTracker {
     }
     return null;
   }
+}
+
+/** Failed polls in a row that make {@link POLL_FAILURE_ALARM_AFTER_MS}, two at least. */
+export function alarmThreshold(pollIntervalMs: number): number {
+  return Math.max(2, Math.ceil(POLL_FAILURE_ALARM_AFTER_MS / pollIntervalMs));
 }
 
 // ============================================================
@@ -404,7 +421,17 @@ export function recentReadStart(nowS: number, syncedTo: number | null): number {
 // OAuth Bridge (self-contained)
 // ============================================================
 
+/** Netatmo refuses further calls for a while. */
+class NetatmoLimitError extends Error {
+  constructor(readonly until: number) {
+    const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60_000));
+    super(`Netatmo's call limit is reached, next try in ${minutes} min`);
+  }
+}
+
 export class NetatmoBridge {
+  /** No call is sent before this time, once Netatmo has reported its limit. */
+  private pausedUntil = 0;
   private logger: Logger;
   private clientId: string;
   private clientSecret: string;
@@ -443,6 +470,26 @@ export class NetatmoBridge {
       this.refreshTimer = null;
     }
     this.accessToken = null;
+  }
+
+  /** The error to report while the calls are paused, null otherwise. */
+  get limit(): NetatmoLimitError | null {
+    return Date.now() < this.pausedUntil ? new NetatmoLimitError(this.pausedUntil) : null;
+  }
+
+  /** The pause Netatmo's answer calls for, in ms, or 0 when it is not the call limit. */
+  private async limitPause(res: Response): Promise<number> {
+    if (res.status !== 403 && res.status !== 429) return 0;
+    let code: unknown;
+    try {
+      code = ((await res.clone().json()) as { error?: { code?: unknown } }).error?.code;
+    } catch {
+      // Not JSON: judged on the status alone
+    }
+    if (code !== LIMIT_ERROR_CODE && res.status !== 429) return 0;
+    const asked = Number(res.headers.get("Retry-After")) * 1000;
+    if (asked > 0) return asked;
+    return code === LIMIT_ERROR_CODE ? LIMIT_PAUSE_MS : BURST_PAUSE_MS;
   }
 
   async getStationsData(): Promise<NetatmoStationsDataResponse> {
@@ -569,12 +616,23 @@ export class NetatmoBridge {
   }
 
   private async apiGet<T>(endpoint: string): Promise<T> {
+    if (this.limit) throw this.limit;
+
     // Auto-refresh if token is expired or about to expire
     if (this.accessToken && this.tokenExpiresAt > 0 && Date.now() > this.tokenExpiresAt - 60_000) {
       await this.doRefreshToken();
     }
 
     let res = await this.authorizedGet(endpoint);
+
+    // Before the token: the limit also comes as a 403, and renewing the token
+    // to call again would only add to it.
+    const pause = await this.limitPause(res);
+    if (pause > 0) {
+      this.pausedUntil = Date.now() + pause;
+      this.logger.warn({ status: res.status, pauseMs: pause }, "Netatmo call limit reached, calls paused");
+      throw new NetatmoLimitError(this.pausedUntil);
+    }
 
     if (res.status === 401 || res.status === 403) {
       // A token we believe fresh got refused: revoked grant, or a
@@ -736,8 +794,8 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
   private status: IntegrationStatus = "disconnected";
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private lastPollAt: string | null = null;
-  private failureTracker = new PollFailureTracker(POLL_FAILURE_ALARM_THRESHOLD);
-  private pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
+  private pollIntervalMs = DEFAULT_POLL_INTERVAL_S * 1000;
+  private failureTracker = new PollFailureTracker(alarmThreshold(DEFAULT_POLL_INTERVAL_S * 1000));
   private retryTimeout: ReturnType<typeof setTimeout> | null = null;
   private retryCount = 0;
   private migrationDone = false;
@@ -748,6 +806,8 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
   private openRainHours = new Map<string, Set<number>>();
   /** Last `sum_rain_24` published, per module. */
   private publishedRain24h = new Map<string, number>();
+  /** When the recent hours were last read, per module. */
+  private rainReadAt = new Map<string, number>();
   /** Consecutive failures of the pending backfill step, per module. */
   private backfillFailures = new Map<string, number>();
 
@@ -778,7 +838,7 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
       { key: "client_id", label: "Client ID", type: "text", required: true, placeholder: "From dev.netatmo.com" },
       { key: "client_secret", label: "Client Secret", type: "password", required: true },
       { key: "refresh_token", label: "Refresh Token", type: "password", required: true, placeholder: "With read_station scope" },
-      { key: "polling_interval", label: "Polling interval (seconds)", type: "number", required: false, defaultValue: "300", placeholder: "Min 60, default 300" },
+      { key: "polling_interval", label: "Polling interval (seconds)", type: "number", required: false, defaultValue: String(DEFAULT_POLL_INTERVAL_S), placeholder: `Min ${MIN_POLL_INTERVAL_S}, default ${DEFAULT_POLL_INTERVAL_S}` },
     ];
   }
 
@@ -800,8 +860,12 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
     const clientId = this.getSetting("client_id")!;
     const clientSecret = this.getSetting("client_secret")!;
     const refreshToken = this.getSetting("refresh_token")!;
-    const pollingIntervalSec = parseInt(this.getSetting("polling_interval") ?? "300", 10);
-    this.pollIntervalMs = (isNaN(pollingIntervalSec) ? 300 : Math.max(pollingIntervalSec, 60)) * 1000;
+    const pollingIntervalSec = parseInt(this.getSetting("polling_interval") ?? String(DEFAULT_POLL_INTERVAL_S), 10);
+    this.pollIntervalMs =
+      (isNaN(pollingIntervalSec) ? DEFAULT_POLL_INTERVAL_S : Math.max(pollingIntervalSec, MIN_POLL_INTERVAL_S)) *
+      1000;
+    this.failureTracker.threshold = alarmThreshold(this.pollIntervalMs);
+    this.rainReadAt.clear();
 
     const tokenFilePath = path.join(this.dataDir, "netatmo-weather-tokens.json");
 
@@ -845,7 +909,7 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
     } catch (err) {
       this.status = "error";
       this.logger.error({ err } as Record<string, unknown>, "Failed to start Netatmo Weather");
-      this.scheduleRetry();
+      this.scheduleRetry(err instanceof NetatmoLimitError ? err.until - Date.now() : 0);
     }
   }
 
@@ -876,6 +940,8 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
     if (!this.bridge || this.status !== "connected") {
       throw new Error("Netatmo Weather not connected");
     }
+    if (this.bridge.limit) throw this.bridge.limit;
+    this.rainReadAt.clear(); // everything is read now
     await this.poll();
     this.logger.info("Manual refresh completed");
   }
@@ -961,6 +1027,14 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
     }
   }
 
+  /** Whether the recent hours are due, and if so notes that they are being read. */
+  private rainReadDue(moduleId: string): boolean {
+    const now = Date.now();
+    if (now - (this.rainReadAt.get(moduleId) ?? 0) < RAIN_READ_INTERVAL_MS) return false;
+    this.rainReadAt.set(moduleId, now);
+    return true;
+  }
+
   /**
    * Publish Netatmo's hourly rain totals: one backfill step, then the recent
    * hours, each with `sourceTimestamp` = its hour start. Sowel writes an hour
@@ -981,19 +1055,21 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
 
     const syncedKey = `rain_synced_to.${moduleId}`;
     const synced = Number(this.getSetting(syncedKey));
-    try {
-      const recent = await this.bridge.getRainHours(
-        stationId,
-        moduleId,
-        recentReadStart(nowS, Number.isFinite(synced) && synced > 0 ? synced : null),
-      );
-      this.publishRecentRainHours(moduleId, modName, recent, nowS);
-      const newest = recent[recent.length - 1];
-      if (newest) this.settingsManager.set(`${SETTINGS_PREFIX}${syncedKey}`, String(newest.hourStart));
-    } catch (err) {
-      this.logger.warn({ err, moduleId } as Record<string, unknown>, "Hourly rain fetch failed");
+    if (this.rainReadDue(moduleId)) {
+      try {
+        const recent = await this.bridge.getRainHours(
+          stationId,
+          moduleId,
+          recentReadStart(nowS, Number.isFinite(synced) && synced > 0 ? synced : null),
+        );
+        this.publishRecentRainHours(moduleId, modName, recent, nowS);
+        const newest = recent[recent.length - 1];
+        if (newest) this.settingsManager.set(`${SETTINGS_PREFIX}${syncedKey}`, String(newest.hourStart));
+      } catch (err) {
+        this.logger.warn({ err, moduleId } as Record<string, unknown>, "Hourly rain fetch failed");
+      }
     }
-    // From the hours known so far, even when this read failed: rain older
+    // From the hours known so far, even when this read failed or was not due: rain older
     // than 24 h ages out instead of freezing sum_rain_24 at its last value.
     const known = [...(this.publishedRain.get(moduleId) ?? new Map<number, number>())].map(
       ([hourStart, mm]) => ({ hourStart, mm }),
@@ -1011,7 +1087,7 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
    * changes: a write puts the device back online until the caller's status.
    */
   private async ageOutRain24h(stationId: string, moduleId: string, modName: string): Promise<void> {
-    if (!this.bridge) return;
+    if (!this.bridge || !this.rainReadDue(moduleId)) return;
     const nowS = Math.floor(Date.now() / 1000);
     let hours: RainHour[];
     try {
@@ -1052,6 +1128,8 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
         "Rain history backfill step",
       );
     } catch (err) {
+      // The call limit says nothing about this step: it is tried again after the pause.
+      if (err instanceof NetatmoLimitError) return;
       const failures = (this.backfillFailures.get(moduleId) ?? 0) + 1;
       if (failures < RAIN_BACKFILL_MAX_FAILURES) {
         this.backfillFailures.set(moduleId, failures);
@@ -1101,6 +1179,8 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
   }
 
   private safePoll(): void {
+    // While the calls are paused, nothing is tried, so nothing fails either.
+    if (this.bridge?.limit) return;
     this.poll().catch((err) => {
       this.logger.warn({ err } as Record<string, unknown>, "Weather poll failed");
       if (this.failureTracker.recordFailure() === "raise") {
@@ -1146,10 +1226,10 @@ class NetatmoWeatherPlugin implements IntegrationPlugin {
   // Retry
   // ============================================================
 
-  private scheduleRetry(): void {
+  private scheduleRetry(minDelayMs = 0): void {
     this.cancelRetry();
     this.retryCount++;
-    const delaySec = Math.min(30 * Math.pow(2, this.retryCount - 1), 600);
+    const delaySec = Math.max(Math.min(30 * Math.pow(2, this.retryCount - 1), 600), Math.ceil(minDelayMs / 1000));
     this.logger.warn({ retryCount: this.retryCount, delaySec }, "Scheduling retry");
     this.retryTimeout = setTimeout(() => {
       this.retryTimeout = null;

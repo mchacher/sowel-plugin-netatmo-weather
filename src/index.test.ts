@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   NetatmoBridge,
   PollFailureTracker,
+  alarmThreshold,
   createPlugin,
   nextBackfillWindow,
   parseRainHours,
@@ -156,6 +157,23 @@ describe("NetatmoBridge apiGet", () => {
     await expect(bridge.getStationsData()).rejects.toThrow(/failed \(403\)/);
     expect(fetchMock.mock.calls.length).toBe(4);
 
+    bridge.disconnect();
+  });
+
+  it.each([
+    ["403 with code 26", () => new Response(JSON.stringify({ error: { code: 26 } }), { status: 403 }), 15],
+    ["429 with a delay", () => new Response("{}", { status: 429, headers: { "Retry-After": "240" } }), 4],
+    ["429 without one", () => new Response("busy", { status: 429 }), 1],
+  ])("pauses the calls on the call limit, without renewing the token (%s)", async (_name, answer, minutes) => {
+    const bridge = buildBridge();
+    fetchMock.mockResolvedValueOnce(tokenResponse("t1"));
+    await bridge.authenticate();
+    fetchMock.mockResolvedValueOnce(answer());
+    const message = `call limit is reached, next try in ${minutes} min`;
+    await expect(bridge.getStationsData()).rejects.toThrow(message);
+    await expect(bridge.getStationsData()).rejects.toThrow(message);
+    // authenticate POST + the refused GET: no token renewal, no second GET
+    expect(fetchMock.mock.calls.length).toBe(2);
     bridge.disconnect();
   });
 
@@ -642,6 +660,80 @@ describe("Netatmo Weather plugin — hourly rain", () => {
     await p.stop();
     expect(rainUpdates()).toHaveLength(0);
     expect(updates.some((u) => u.device === "Pluviomètre")).toBe(true);
+  });
+
+  describe("number of calls", () => {
+    const MIN = 60_000;
+    const apiCalls = () => fetchMock.mock.calls.filter((c) => String(c[0]).includes("/api/")).length;
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const pass = async (minutes: number) => {
+      for (let i = 0; i < minutes; i++) {
+        await vi.advanceTimersByTimeAsync(MIN);
+        await settle();
+      }
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      });
+      vi.setSystemTime(NOW_S * 1000);
+      settings.set(SETTING("rain_backfill"), String(CURRENT_HOUR - 364 * 86_400)); // done
+    });
+
+    it.each([
+      ["by default", undefined, 12],
+      ["with 300 s saved earlier", "300", 18],
+      ["with less than the minimum", "60", 18],
+    ])("in an hour, with a rain gauge (%s)", async (_name, interval, expected) => {
+      if (interval) settings.set("integration.netatmo_weather.polling_interval", interval);
+      const p = plugin();
+      await p.start();
+      fetchMock.mockClear();
+      await pass(60);
+      await p.stop();
+      expect(apiCalls()).toBe(expected);
+    });
+
+    it("stops for 15 minutes at the limit, then goes on", async () => {
+      const p = plugin();
+      await p.start();
+      const normal = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify({ error: { code: 26 } }), { status: 403 }));
+      fetchMock.mockClear();
+      await pass(10);
+      expect(apiCalls()).toBe(1);
+      fetchMock.mockImplementation(normal);
+      await expect(p.refresh()).rejects.toThrow("call limit");
+      await pass(14); // the poll of minute 20 falls in the pause
+      expect(apiCalls()).toBe(1);
+      await pass(6);
+      await p.stop();
+      expect(apiCalls()).toBe(3);
+    });
+
+    it("does not skip a step of the rain history because of the limit", async () => {
+      settings.delete(SETTING("rain_backfill"));
+      const base = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: string) =>
+        url.includes("/api/getmeasure")
+          ? new Response(JSON.stringify({ error: { code: 26 } }), { status: 403 })
+          : base(url),
+      );
+      const p = plugin();
+      await p.start();
+      await pass(120);
+      await p.stop();
+      expect(settings.get(SETTING("rain_backfill"))).toBeUndefined();
+    });
+  });
+
+  it.each([
+    [600_000, 3],
+    [300_000, 6],
+    [7_200_000, 2],
+  ])("raises the alarm after about 30 minutes, two failures at least (%i ms)", (interval, failures) => {
+    expect(alarmThreshold(interval)).toBe(failures);
   });
 
   const SETTING = (k: string) => `integration.netatmo_weather.${k}.${rainModule._id}`;
